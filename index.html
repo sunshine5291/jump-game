@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>跳一跳</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    overflow: hidden;
+    background: #f0e6d3;
+    font-family: 'PingFang SC', 'Microsoft YaHei', 'Helvetica Neue', sans-serif;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; }
+
+  #score-wrap {
+    position: fixed; top: max(30px, env(safe-area-inset-top, 30px)); left: 50%;
+    transform: translateX(-50%); text-align: center;
+    pointer-events: none; z-index: 10;
+  }
+  #score {
+    font-size: 52px; font-weight: 800; color: #3a3a3a;
+    letter-spacing: 2px;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    transition: transform 0.15s;
+  }
+  #score.pop { transform: scale(1.25); }
+  #combo {
+    font-size: 18px; font-weight: 600; color: #ff6b6b;
+    margin-top: 2px; opacity: 0; transition: opacity 0.2s;
+  }
+  #combo.show { opacity: 1; }
+
+  #gameover {
+    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(30,30,30,0.55); display: none;
+    justify-content: center; align-items: center; flex-direction: column;
+    z-index: 100; cursor: pointer;
+  }
+  #gameover.show { display: flex; }
+  #gameover .title {
+    font-size: 32px; color: #fff; font-weight: 700;
+    margin-bottom: 16px; letter-spacing: 2px;
+  }
+  #gameover .final-score {
+    font-size: 72px; color: #ffe66d; font-weight: 800;
+    margin-bottom: 6px; line-height: 1;
+  }
+  #gameover .high-score {
+    font-size: 18px; color: rgba(255,255,255,0.7);
+    margin-bottom: 44px;
+  }
+  #gameover .restart {
+    font-size: 18px; color: #fff;
+    background: rgba(255,255,255,0.18);
+    padding: 10px 36px; border-radius: 24px;
+    letter-spacing: 1px;
+  }
+
+  #hint {
+    position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%);
+    color: #b0a89a; font-size: 15px; pointer-events: none; z-index: 10;
+    transition: opacity 0.6s; letter-spacing: 1px;
+  }
+</style>
+</head>
+<body>
+
+<div id="score-wrap">
+  <div id="score">0</div>
+  <div id="combo"></div>
+</div>
+
+<div id="gameover">
+  <div class="title">游戏结束</div>
+  <div class="final-score" id="final-score">0</div>
+  <div class="high-score" id="high-score">最高分: 0</div>
+  <div class="restart">点击重新开始</div>
+</div>
+
+<div id="hint">按住屏幕蓄力，松开跳跃</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.157.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============ DOM ============
+const scoreEl   = document.getElementById('score');
+const comboEl   = document.getElementById('combo');
+const goEl      = document.getElementById('gameover');
+const finalEl   = document.getElementById('final-score');
+const highEl    = document.getElementById('high-score');
+const hintEl    = document.getElementById('hint');
+
+// ============ SCENE ============
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf5f0e8);
+scene.fog = new THREE.Fog(0xf5f0e8, 18, 45);
+
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.5, 60);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ============ LIGHTS ============
+scene.add(new THREE.AmbientLight(0xfff5eb, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(8, 18, 4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 60;
+sun.shadow.camera.left = -16; sun.shadow.camera.right = 16;
+sun.shadow.camera.top = 16;   sun.shadow.camera.bottom = -16;
+sun.shadow.bias = -0.0004;
+scene.add(sun);
+
+// ============ GROUND ============
+const groundGeo = new THREE.PlaneGeometry(40, 40);
+const groundMat = new THREE.MeshPhongMaterial({ color: 0xf5f0e8, depthWrite: false });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.02;
+ground.receiveShadow = true;
+ground.renderOrder = 1;
+scene.add(ground);
+
+// ============ CONSTANTS ============
+const PH     = 0.44;   // platform height
+const MAX_CH = 1500;   // max charge ms
+const MIN_JD = 0.6;    // min jump distance
+const MAX_JD = 7.8;    // max jump distance
+const COLORS = [
+  0xFF6B6B, 0x4ECDC4, 0xFFE66D, 0xA8E6CF, 0xFF8B94,
+  0xB8A9C9, 0x87CEEB, 0xFFB347, 0x77DD77, 0xF49AC2,
+  0x6CB4EE, 0xF7DC6F, 0xBB8FCE, 0x82E0AA,
+];
+
+// ============ PLAYER ============
+const player = new THREE.Group();
+
+const bodyGeo = new THREE.CylinderGeometry(0.18, 0.22, 0.42, 20);
+const bodyMat = new THREE.MeshPhongMaterial({ color: 0x2c2c2c, specular: 0x111111, shininess: 20 });
+const body = new THREE.Mesh(bodyGeo, bodyMat);
+body.position.y = 0.21;
+body.castShadow = true;
+player.add(body);
+
+const headGeo = new THREE.SphereGeometry(0.17, 20, 20);
+const headMat = new THREE.MeshPhongMaterial({ color: 0x2c2c2c, specular: 0x222222, shininess: 30 });
+const head = new THREE.Mesh(headGeo, headMat);
+head.position.y = 0.57;
+head.castShadow = true;
+player.add(head);
+
+// shadow disc under player
+const shadowGeo = new THREE.CircleGeometry(0.22, 16);
+const shadowMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.25, depthWrite: false });
+const shadowDisc = new THREE.Mesh(shadowGeo, shadowMat);
+shadowDisc.rotation.x = -Math.PI / 2;
+shadowDisc.position.y = -0.01;
+shadowDisc.renderOrder = 1;
+player.add(shadowDisc);
+
+scene.add(player);
+
+// ring indicator for charging
+const ringGeo = new THREE.TorusGeometry(0.28, 0.04, 8, 32);
+const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthTest: false, depthWrite: false });
+const ring = new THREE.Mesh(ringGeo, ringMat);
+ring.rotation.x = -Math.PI / 2;
+ring.position.y = 0.02;
+ring.renderOrder = 2;
+player.add(ring);
+
+// ============ STATE ============
+let state     = 'waiting';   // waiting | charging | jumping | gameover
+let score     = 0;
+let combo     = 0;
+let highScore = 0;
+try { highScore = parseInt(localStorage.getItem('jj_high') || '0') || 0; } catch(e){}
+let chargeStart = 0;
+let power      = 0;
+let platforms  = [];
+let platIdx    = 0;
+let dirIdx     = 0;   // 0→+X, 1→+Z
+let jProgress  = 0;
+let jDuration  = 0;
+let jStart     = new THREE.Vector3();
+let jEnd       = new THREE.Vector3();
+let jArcH      = 0;
+let jLanded    = false;
+let bounceT    = 0;
+let bouncing   = false;
+let falling    = false;
+let fallV      = 0;
+let fallT      = 0;
+let lookTarget = new THREE.Vector3();
+let camTarget  = new THREE.Vector3();
+
+// ============ PLATFORM ============
+function createPlatform(x, z, sx, sz) {
+  const geo = new THREE.BoxGeometry(sx, PH, sz);
+  const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+  const mat = new THREE.MeshPhongMaterial({ color, specular: 0x222222, shininess: 10 });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x, PH / 2, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  return { mesh, pos: new THREE.Vector3(x, 0, z), size: new THREE.Vector3(sx, PH, sz) };
+}
+
+function getDiff() {
+  const d = Math.min(score / 70, 1);
+  return {
+    minDist: 2.0 + d * 1.2,
+    maxDist: 3.8 + d * 2.8,
+    minSize: 1.7 - d * 0.7,
+    maxSize: 2.3 - d * 0.9,
+  };
+}
+
+function genPlatform() {
+  const last = platforms[platforms.length - 1];
+  const diff = getDiff();
+  const dist = diff.minDist + Math.random() * (diff.maxDist - diff.minDist);
+  const size = diff.minSize + Math.random() * (diff.maxSize - diff.minSize);
+  const nx = dirIdx % 2 === 0 ? last.pos.x + dist : last.pos.x;
+  const nz = dirIdx % 2 === 1 ? last.pos.z + dist : last.pos.z;
+  dirIdx++;
+  const p = createPlatform(nx, nz, size, size);
+  platforms.push(p);
+  return p;
+}
+
+function setCameraInstant(target) {
+  lookTarget.copy(target);
+  camTarget.set(target.x - 5.5, target.y + 7.5, target.z - 5.5);
+  camera.position.copy(camTarget);
+  camera.lookAt(lookTarget);
+}
+
+// ============ GAME LOGIC ============
+function resetGame() {
+  // clean old platforms
+  for (const p of platforms) scene.remove(p.mesh);
+  platforms = [];
+
+  score = 0; combo = 0; platIdx = 0; dirIdx = 0;
+  state = 'waiting'; bouncing = false; falling = false;
+  jLanded = false; power = 0;
+
+  // init platforms
+  const p0 = createPlatform(0, 0, 2.0, 2.0);
+  platforms.push(p0);
+  genPlatform();
+
+  // place player
+  player.position.set(0, PH, 0);
+  player.scale.set(1, 1, 1);
+  player.rotation.set(0, 0, 0);
+  shadowDisc.position.y = -0.01;
+  ring.material.opacity = 0;
+
+  setCameraInstant(player.position);
+
+  scoreEl.textContent = '0';
+  scoreEl.classList.remove('pop');
+  comboEl.textContent = '';
+  comboEl.classList.remove('show');
+  goEl.classList.remove('show');
+  hintEl.style.opacity = '1';
+  highEl.textContent = `最高分: ${highScore}`;
+}
+
+function startCharge() {
+  if (state !== 'waiting') return;
+  state = 'charging';
+  chargeStart = performance.now();
+  hintEl.style.opacity = '0';
+}
+
+function endCharge() {
+  if (state !== 'charging') return;
+  state = 'jumping';
+  jLanded = false;
+
+  const ct = performance.now() - chargeStart;
+  power = Math.min(ct / MAX_CH, 1);
+
+  const dist = MIN_JD + power * (MAX_JD - MIN_JD);
+  const curP = platforms[platIdx];
+  const nextP = platforms[platIdx + 1];
+
+  const dir = new THREE.Vector3()
+    .subVectors(nextP.pos.clone(), curP.pos.clone())
+    .normalize();
+
+  jStart.copy(player.position);
+  jEnd.copy(curP.pos.clone().setY(PH)).add(dir.clone().multiplyScalar(dist));
+  jEnd.y = PH;
+  jArcH = dist * 0.45 + 0.6;
+  jDuration = 0.25 + dist * 0.12;
+  jProgress = 0;
+
+  ring.material.opacity = 0;
+}
+
+function checkLanding() {
+  const nextP = platforms[platIdx + 1];
+  const dx = Math.abs(jEnd.x - nextP.pos.x);
+  const dz = Math.abs(jEnd.z - nextP.pos.z);
+  const hw = nextP.size.x / 2;
+  const hd = nextP.size.z / 2;
+
+  if (dx < hw && dz < hd) {
+    // success
+    const centerDist = Math.sqrt(dx * dx + dz * dz);
+    const perfectThresh = Math.min(hw, hd) * 0.3;
+
+    if (centerDist < perfectThresh) {
+      combo++;
+      const bonus = 1 + combo;
+      score += bonus;
+      comboEl.textContent = combo > 1 ? `完美 x${combo} +${bonus}` : '完美! +2';
+      comboEl.classList.add('show');
+      clearTimeout(comboEl._t);
+      comboEl._t = setTimeout(() => comboEl.classList.remove('show'), 900);
+    } else {
+      combo = 0;
+      score += 1;
+    }
+
+    player.position.set(jEnd.x, PH, jEnd.z);
+    player.rotation.set(0, 0, 0);
+    player.scale.set(1, 1, 1);
+
+    bouncing = true;
+    bounceT = 0;
+
+    platIdx++;
+    genPlatform();
+
+    // trim old platforms
+    while (platforms.length > 4) {
+      const old = platforms.shift();
+      scene.remove(old.mesh);
+      platIdx--;
+    }
+
+    lookTarget.copy(player.position);
+    camTarget.set(player.position.x - 5.5, player.position.y + 7.5, player.position.z - 5.5);
+
+    scoreEl.textContent = score;
+    scoreEl.classList.add('pop');
+    setTimeout(() => scoreEl.classList.remove('pop'), 150);
+
+    setTimeout(() => { if (state === 'jumping') state = 'waiting'; }, 120);
+  } else {
+    // miss
+    combo = 0;
+    falling = true;
+    fallV = 0;
+    fallT = 0;
+  }
+}
+
+// ============ INPUT ============
+function onPress(e) { e.preventDefault(); startCharge(); }
+function onRelease(e) { e.preventDefault(); if (state === 'charging') endCharge(); }
+
+renderer.domElement.addEventListener('mousedown', onPress);
+renderer.domElement.addEventListener('mouseup', onRelease);
+renderer.domElement.addEventListener('touchstart', onPress, { passive: false });
+renderer.domElement.addEventListener('touchend', onRelease, { passive: false });
+
+window.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); startCharge(); } });
+window.addEventListener('keyup', e => { if (e.code === 'Space') { e.preventDefault(); if (state === 'charging') endCharge(); } });
+
+goEl.addEventListener('click', () => { if (state === 'gameover') resetGame(); });
+goEl.addEventListener('touchend', e => { e.preventDefault(); if (state === 'gameover') resetGame(); });
+
+// ============ RESIZE ============
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ============ LOOP ============
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+
+  // --- charging ---
+  if (state === 'charging') {
+    const ct = performance.now() - chargeStart;
+    power = Math.min(ct / MAX_CH, 1);
+    const sy = 1 - power * 0.55;
+    const sxz = 1 + power * 0.22;
+    player.scale.set(sxz, sy, sxz);
+    ring.material.opacity = power * 0.7;
+    ring.scale.setScalar(0.8 + power * 0.6);
+  }
+
+  // --- jumping ---
+  if (state === 'jumping' && !jLanded) {
+    jProgress += dt / jDuration;
+    if (jProgress >= 1) {
+      jProgress = 1;
+      jLanded = true;
+      player.scale.set(1, 1, 1);
+      checkLanding();
+    } else {
+      const t = jProgress;
+      player.position.x = THREE.MathUtils.lerp(jStart.x, jEnd.x, t);
+      player.position.z = THREE.MathUtils.lerp(jStart.z, jEnd.z, t);
+      player.position.y = jStart.y + Math.sin(t * Math.PI) * jArcH;
+      player.rotation.x = Math.sin(t * Math.PI) * 0.35;
+      player.rotation.z = 0;
+    }
+  }
+
+  // --- bounce ---
+  if (bouncing) {
+    bounceT += dt;
+    const dur = 0.35;
+    const t = bounceT / dur;
+    if (t >= 1) {
+      bouncing = false;
+      player.scale.set(1, 1, 1);
+    } else {
+      const decay = 1 - t;
+      const wave = Math.sin(t * Math.PI * 2.8);
+      player.scale.set(1 + 0.18 * Math.abs(wave) * decay, 1 - 0.35 * Math.abs(wave) * decay, 1 + 0.18 * Math.abs(wave) * decay);
+    }
+  }
+
+  // --- falling ---
+  if (falling) {
+    fallT += dt;
+    fallV += 18 * dt;
+    player.position.y -= fallV * dt;
+    player.rotation.x += dt * 5;
+    player.rotation.z += dt * 1.5;
+    if (fallT > 0.7 && state !== 'gameover') {
+      state = 'gameover';
+      if (score > highScore) { highScore = score; try { localStorage.setItem('jj_high', highScore); } catch(e){} }
+      finalEl.textContent = score;
+      highEl.textContent = `最高分: ${highScore}`;
+      goEl.classList.add('show');
+    }
+  }
+
+  // --- camera ---
+  const ppos = player.position;
+  const desiredLook = new THREE.Vector3(ppos.x, ppos.y + 0.3, ppos.z);
+  const desiredCam = new THREE.Vector3(ppos.x - 5.5, ppos.y + 7.5, ppos.z - 5.5);
+
+  if (state === 'gameover' && fallT > 0.3) {
+    // zoom out slightly on death
+    desiredCam.y += 2;
+    desiredCam.x -= 2;
+    desiredCam.z -= 2;
+  }
+
+  lookTarget.lerp(desiredLook, 4 * dt);
+  camTarget.lerp(desiredCam, 4 * dt);
+  camera.position.copy(camTarget);
+  camera.lookAt(lookTarget);
+
+  renderer.render(scene, camera);
+}
+
+// ============ START ============
+highEl.textContent = `最高分: ${highScore}`;
+resetGame();
+animate();
+</script>
+</body>
+</html>
